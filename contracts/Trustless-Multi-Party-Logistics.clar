@@ -12,6 +12,9 @@
 (define-constant ERR_INVALID_PARTY (err u105))
 (define-constant ERR_MILESTONE_NOT_READY (err u106))
 (define-constant ERR_EMERGENCY_ACTIVE (err u107))
+(define-constant ERR_DISPUTE_EXISTS (err u108))
+(define-constant ERR_NO_DISPUTE (err u109))
+(define-constant ERR_NOT_ARBITER (err u110))
 
 (define-constant MILESTONE_PICKUP u1)
 (define-constant MILESTONE_LOADED_TRUCK u2)
@@ -28,6 +31,16 @@
 (define-constant PARTY_WAREHOUSE u4)
 
 (define-data-var shipment-counter uint u0)
+
+(define-map disputes uint {
+  raised-by: principal,
+  raised-at: uint,
+  reason: (string-utf8 256),
+  is-resolved: bool,
+  resolution: (string-utf8 256)
+})
+
+(define-map arbiters principal bool)
 
 (define-map shipments uint {
   shipper: principal,
@@ -327,4 +340,82 @@
     })
     none
   )
+)
+
+(define-public (register-arbiter (arbiter principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-set arbiters arbiter true)
+    (ok true)
+  )
+)
+
+(define-public (remove-arbiter (arbiter principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (map-delete arbiters arbiter)
+    (ok true)
+  )
+)
+
+(define-private (is-party-in-shipment (shipment-id uint) (party principal))
+  (match (map-get? shipments shipment-id)
+    shipment
+      (or (is-eq party (get shipper shipment))
+          (is-eq party (get trucker shipment))
+          (is-eq party (get freight-company shipment))
+          (is-eq party (get warehouse shipment)))
+    false
+  )
+)
+
+(define-public (raise-dispute (shipment-id uint) (reason (string-utf8 256)))
+  (let ((shipment (unwrap! (map-get? shipments shipment-id) ERR_SHIPMENT_NOT_FOUND))
+        (existing-dispute (map-get? disputes shipment-id)))
+    
+    (asserts! (is-party-in-shipment shipment-id tx-sender) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none existing-dispute) ERR_DISPUTE_EXISTS)
+    
+    (map-set disputes shipment-id {
+      raised-by: tx-sender,
+      raised-at: stacks-block-height,
+      reason: reason,
+      is-resolved: false,
+      resolution: u""
+    })
+    
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (shipment-id uint) (resolution (string-utf8 256)) (refund-to-shipper bool))
+  (let ((dispute (unwrap! (map-get? disputes shipment-id) ERR_NO_DISPUTE))
+        (shipment (unwrap! (map-get? shipments shipment-id) ERR_SHIPMENT_NOT_FOUND))
+        (is-arbiter (default-to false (map-get? arbiters tx-sender))))
+    
+    (asserts! is-arbiter ERR_NOT_ARBITER)
+    (asserts! (not (get is-resolved dispute)) ERR_ALREADY_COMPLETED)
+    
+    (map-set disputes shipment-id (merge dispute {
+      is-resolved: true,
+      resolution: resolution
+    }))
+    
+    (if refund-to-shipper
+        (let ((balance (get-shipment-balance shipment-id)))
+          (if (> balance u0)
+              (try! (as-contract (stx-transfer? balance tx-sender (get shipper shipment))))
+              true))
+        true)
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-dispute (shipment-id uint))
+  (map-get? disputes shipment-id)
+)
+
+(define-read-only (is-arbiter (address principal))
+  (default-to false (map-get? arbiters address))
 )
